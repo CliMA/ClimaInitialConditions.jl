@@ -1,7 +1,7 @@
 name = "ClimaInitialConditions"
 uuid = "a7be033f-8c2c-4c2d-9045-a1e5e881f8d2"
 authors = ["CliMA Contributors <clima-software@caltech.edu>"]
-version = "0.1.0"
+version = "0.1.1"
 
 [deps]
 CDSAPI = "8a7b9de3-9c00-473e-88b4-7eccd7ef2fea"

@@ -4,6 +4,11 @@ The name of the model-level atmosphere state file for `date`.
 raw_filename(date) = "era5_raw_$(datetimestamp(date)).nc"
 
 """
+The name of the atmosphere file that ClimaAtmos reads for `date`.
+"""
+atmos_filename(date) = "era5_init_processed_internal_$(datetimestamp(date)).nc"
+
+"""
 The name of the sea surface temperature file for `date`.
 """
 sst_filename(date) = "sst_processed_$(datetimestamp(date)).nc"
@@ -35,9 +40,11 @@ The name of the file recording which request built the cached files for `date`.
 """
 version_filename(date) = "era5_request_version_$(datetimestamp(date)).txt"
 
-# Bump when the requested variables change, so a shared cache stops serving
-# files built from the previous request.
-const REQUEST_VERSION = 1
+# Bump when the requested variables or the processing change, so a shared cache
+# stops serving files built the previous way.
+#   1: first release
+#   2: adds `w`, `crwc`, and `cswc`, and the atmosphere file on altitudes
+const REQUEST_VERSION = 2
 
 """
 The seconds after which a lock left by a killed process counts as abandoned.
@@ -73,10 +80,11 @@ function tmpdir_date(name)
 end
 
 """
-The names of all six output files for `date`.
+The names of all seven output files for `date`.
 """
 output_filenames(date) = [
     raw_filename(date),
+    atmos_filename(date),
     sst_filename(date),
     sic_filename(date),
     land_filename(date),

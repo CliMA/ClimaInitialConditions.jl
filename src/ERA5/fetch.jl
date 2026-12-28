@@ -163,7 +163,9 @@ function download_and_cache(
     mktempdir(dir; prefix = tmpdir_prefix(date)) do tmpdir
         files = download_source_files(date, tmpdir; retrieve_fn, wait, attempts)
         @info "Preprocessing ERA5 initial conditions" date
-        build_raw(files.model, files.surface, joinpath(tmpdir, raw_filename(date)))
+        raw_path = joinpath(tmpdir, raw_filename(date))
+        build_raw(files.model, files.surface, raw_path)
+        process_atmos(raw_path, joinpath(tmpdir, atmos_filename(date)))
         process_sst(files.surface, joinpath(tmpdir, sst_filename(date)); date)
         process_sic(files.surface, joinpath(tmpdir, sic_filename(date)); date)
         process_land(files.surface, joinpath(tmpdir, land_filename(date)))
@@ -178,4 +180,43 @@ function download_and_cache(
     end
     @info "ERA5 initial conditions ready" dir date
     return nothing
+end
+
+"""
+    fetch_atmos(start_date; dir = cache_dir(), kwargs...)
+
+The path of the atmosphere file for `start_date` in `dir`, made if it is not
+there. Built from the raw file in `dir` if that exists, without the network.
+Otherwise everything is fetched with [`fetch_initial_conditions`](@ref), which
+takes the `kwargs`.
+
+A file that is already in `dir` is returned as it is, so `dir` can hold files
+that were built some other way. The exception is a cache that this package built
+with an earlier request version, which is fetched again.
+
+Under MPI, call this on the root process only.
+"""
+function fetch_atmos(start_date; dir = cache_dir(), kwargs...)
+    date = Dates.DateTime(start_date)
+    path = joinpath(dir, atmos_filename(date))
+    raw_path = joinpath(dir, raw_filename(date))
+    outdated() = !(cached_request_version(dir, date) in (nothing, REQUEST_VERSION))
+    if !outdated()
+        isfile(path) && return path
+        if isfile(raw_path)
+            lock = joinpath(dir, lock_filename(date))
+            Pidfile.mkpidlock(lock; stale_age = LOCK_STALE_AGE) do
+                # Another process may have built it while this one waited
+                isfile(path) && return nothing
+                cleanup_tmpdirs(dir, date)
+                mktempdir(dir; prefix = tmpdir_prefix(date)) do tmpdir
+                    process_atmos(raw_path, joinpath(tmpdir, basename(path)))
+                    mv(joinpath(tmpdir, basename(path)), path)
+                end
+            end
+            return path
+        end
+    end
+    fetch_initial_conditions(date; dir, kwargs...)
+    return path
 end

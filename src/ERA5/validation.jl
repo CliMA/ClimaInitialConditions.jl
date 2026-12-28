@@ -23,8 +23,27 @@ function validate_raw(ds, filename)
     for dim in ("longitude", "latitude", "model_level", "valid_time")
         haskey(ds.dim, dim) || error("Missing dimension $dim in $filename")
     end
-    check_no_nan(ds, ["u", "v", "t", "q", "skt", "sp", "surface_geopotential"], filename)
+    names = [last.(MODEL_LEVEL_PARAMS); "skt"; "sp"; "surface_geopotential"]
+    check_no_nan(ds, names, filename)
     check_model_levels(ds, filename)
+    return nothing
+end
+
+"""
+    validate_atmos(ds, filename)
+
+Check the variables, the altitudes, and the lowest and highest slice of the
+atmosphere file. `process_atmos` checks every slice as it writes it, and the file
+is several GB, so this does not read all of it back.
+"""
+function validate_atmos(ds, filename)
+    names = ["t", "q", "u", "v", "w", "p_3d", CONDENSATE_NAMES..., "p", "skt", "z_sfc"]
+    check_present(ds, names, filename)
+    issorted(Array(ds["z"]); lt = <=) || error("z in $filename does not increase")
+    for name in names, n in (1, ds.dim["z"])
+        all(x -> !ismissing(x) && isfinite(x), ds[name][:, :, n]) ||
+            error("Variable $name in $filename contains missing or NaN values")
+    end
     return nothing
 end
 
@@ -82,6 +101,7 @@ files for `date`. Errors on the first problem found.
 function validate_dir(dir, date)
     checks = (
         (raw_filename(date), validate_raw),
+        (atmos_filename(date), validate_atmos),
         (sst_filename(date), validate_sst),
         (sic_filename(date), validate_sic),
         (land_filename(date), validate_land),

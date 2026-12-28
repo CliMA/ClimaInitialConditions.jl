@@ -45,18 +45,22 @@ using ..ClimaInitialConditions:
     zero_fill
 
 export fetch_initial_conditions,
+    fetch_atmos,
     cache_dir,
     credentials_available,
     files_complete,
     validate_dir,
     output_filenames,
     raw_filename,
+    atmos_filename,
     sst_filename,
     sic_filename,
     land_filename,
     bucket_filename,
     albedo_filename,
     build_raw,
+    process_atmos,
+    stretched_altitudes,
     process_sst,
     process_sic,
     process_land,
@@ -69,6 +73,7 @@ include("download.jl")
 include("soil.jl")
 include("processing_ocean.jl")
 include("processing_land.jl")
+include("model_levels.jl")
 include("processing_atmos.jl")
 include("validation.jl")
 include("fetch.jl")
