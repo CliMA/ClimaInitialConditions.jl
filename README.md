@@ -13,7 +13,8 @@ writes the NetCDF files that ClimaCoupler, ClimaAtmos, and ClimaLand read:
 
 | File                                     | Contents                           |
 |:---------------------------------------- |:---------------------------------- |
-| `era5_raw_YYYYMMDD_HHMM.nc`              | model-level atmosphere state       |
+| `era5_raw_YYYYMMDD_HHMM.nc`              | ERA5 model-level atmosphere state  |
+| `era5_init_processed_internal_YYYYMMDD_HHMM.nc` | atmosphere state on altitudes |
 | `sst_processed_YYYYMMDD_HHMM.nc`         | sea surface temperature, Celsius   |
 | `sic_processed_YYYYMMDD_HHMM.nc`         | sea ice concentration, percent     |
 | `era5_land_processed_YYYYMMDD_HHMM.nc`   | integrated land initial conditions |
@@ -50,15 +51,16 @@ set `CDSAPI_URL` and `CDSAPI_KEY` instead.
 The requests and the processing are ported from the private
 [CliMA/WeatherQuest](https://github.com/CliMA/WeatherQuest) repository, which
 builds the `wxquest_initial_conditions` artifact. Ported functions name their
-WeatherQuest source in their docstring, and WeatherQuest
-`processing/preprocessing.jl` now calls the `process_*` functions here rather
-than its own copies. The differences that remain are deliberate: the
-model-level state takes one MARS request rather than two, and the files hold
-only the variables that a consumer reads. The
+WeatherQuest source in their docstring. The differences that remain are
+deliberate, and the
 [documentation](https://clima.github.io/ClimaInitialConditions.jl/dev/) lists them.
 
 The atmosphere state is on the 137 native model levels, from the
 `reanalysis-era5-complete` MARS archive, which has a licence of its own to
-accept. Run WeatherQuest `processing/preprocessing.jl --groups atmos` over the
-cache to turn it into the `era5_init_processed_internal_*.nc` that ClimaAtmos
-reads; ClimaAtmos cannot read the raw file on its own.
+accept. `ERA5.process_atmos` interpolates it to the altitudes that ClimaAtmos
+reads. To rebuild that file from a raw file that you already have, without a
+download:
+
+```julia
+ERA5.process_atmos("era5_raw_20200101_0000.nc", "era5_init_processed_internal_20200101_0000.nc")
+```

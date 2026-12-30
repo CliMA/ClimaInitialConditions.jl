@@ -13,7 +13,7 @@ For a start date, `ERA5` downloads the reanalysis, processes it into the NetCDF
 files that ClimaCoupler, ClimaAtmos, and ClimaLand read, validates it, and
 caches it. Later runs for the same date do not use the network.
 
-One call does everything and returns the directory holding the six output files
+One call does everything and returns the directory holding the seven output files
 for that date:
 
 ```julia
@@ -24,8 +24,9 @@ date = Dates.DateTime(2010, 1, 1)
 dir = ERA5.fetch_initial_conditions(date)
 
 ERA5.output_filenames(date)
-# 6-element Vector{String}:
+# 7-element Vector{String}:
 #  "era5_raw_20100101_0000.nc"
+#  "era5_init_processed_internal_20100101_0000.nc"
 #  "sst_processed_20100101_0000.nc"
 #  "sic_processed_20100101_0000.nc"
 #  "era5_land_processed_20100101_0000.nc"
@@ -73,8 +74,9 @@ The model-level state comes from
 which has a licence of its own to accept alongside the ERA5 one.
 
 The Copernicus servers queue the requests. A download usually takes minutes,
-but it can take hours when the queue is busy. A date is roughly 4 GB, most of
-it the seven model-level fields on 137 levels.
+but it can take hours when the queue is busy. A date takes about 6 GB of
+cache, most of it the atmosphere file. Start Julia with several threads
+(`julia -t 8`) to build that file faster.
 
 ### Running under MPI
 
@@ -119,42 +121,31 @@ archived hourly, so the start time has to land on the hour; `00:00` is the
 usual one and the only one the ClimaCoupler and ClimaAtmos path lookups accept
 today.
 
-| File                                     | Holds                                                                                                     | Read by                                   |
-|:---------------------------------------- |:--------------------------------------------------------------------------------------------------------- |:----------------------------------------- |
-| `era5_raw_YYYYMMDD_HHMM.nc`              | `u`, `v`, `t`, `q`, `clwc`, `ciwc` on the 137 ERA5 model levels, plus `skt`, `sp`, `surface_geopotential` | WeatherQuest `to_z_levels_3d_model`       |
-| `sst_processed_YYYYMMDD_HHMM.nc`         | `SST` in Celsius, land filled by nearest neighbor                                                         | prescribed ocean                          |
-| `sic_processed_YYYYMMDD_HHMM.nc`         | `SEAICE` in percent, and `ISTL1` in Kelvin                                                                | prescribed sea ice                        |
-| `era5_land_processed_YYYYMMDD_HHMM.nc`   | `skt`, `tsn`, `swe`, `swvl`, `stl`                                                                        | ClimaLand integrated land                 |
-| `era5_bucket_processed_YYYYMMDD_HHMM.nc` | `W`, `Ws`, `S`, `T`, `tsn`, `skt`                                                                         | bucket land                               |
-| `albedo_processed_YYYYMMDD_HHMM.nc`      | `sw_alb_clr`, the ERA5 forecast albedo                                                                    | bucket, when `bucket_albedo_type: "era5"` |
+| File                                            | Holds                                                                                                                | Read by                                   |
+|:----------------------------------------------- |:-------------------------------------------------------------------------------------------------------------------- |:----------------------------------------- |
+| `era5_raw_YYYYMMDD_HHMM.nc`                     | `t`, `u`, `v`, `q`, `w`, and four condensates on the 137 ERA5 model levels, plus `skt`, `sp`, `surface_geopotential` | `process_atmos`                           |
+| `era5_init_processed_internal_YYYYMMDD_HHMM.nc` | the same fields on altitudes, with pressure `p_3d` and `w` in m/s                                                    | ClimaAtmos `WeatherModel`                 |
+| `sst_processed_YYYYMMDD_HHMM.nc`                | `SST` in Celsius, land filled by nearest neighbor                                                                    | prescribed ocean                          |
+| `sic_processed_YYYYMMDD_HHMM.nc`                | `SEAICE` in percent, and `ISTL1` in Kelvin                                                                           | prescribed sea ice                        |
+| `era5_land_processed_YYYYMMDD_HHMM.nc`          | `skt`, `tsn`, `swe`, `swvl`, `stl`                                                                                   | ClimaLand integrated land                 |
+| `era5_bucket_processed_YYYYMMDD_HHMM.nc`        | `W`, `Ws`, `S`, `T`, `tsn`, `skt`                                                                                    | bucket land                               |
+| `albedo_processed_YYYYMMDD_HHMM.nc`             | `sw_alb_clr`, the ERA5 forecast albedo                                                                               | bucket, when `bucket_albedo_type: "era5"` |
 
 The atmosphere state comes from `reanalysis-era5-complete`, the MARS archive,
-on the 137 native model levels. Levels keep the order MARS delivers them, level
-1 at the model top and level 137 at the surface; `to_z_levels_3d_model` reads
-that order off the `model_level` coordinate and flips it itself, and the hybrid
-coefficients that turn levels into pressures are indexed by level number.
+on the 137 native model levels. `process_atmos` interpolates it to altitudes:
 
-Run WeatherQuest `processing/preprocessing.jl --groups atmos` over the cache
-directory to turn the raw file into the `era5_init_processed_internal_*.nc`
-that ClimaAtmos reads. That is the only atmosphere path WeatherQuest has:
-`to_z_levels_3d_model` takes model levels and rejects pressure levels.
-Everything it needs is in the raw file except the L137 hybrid `a`/`b`
-coefficients, which `read_hybrid_coeffs` takes from its bundled
-`processing/l137_hybrid_ab.txt`.
-
-ClimaAtmos cannot read the raw file on its own. `weather_model_data_path` falls
-back to `to_z_levels_1d` when no processed file is present, and that fallback
-asserts a `pressure_level` dimension, so WeatherQuest has to run in between.
-
-!!! note "The atmosphere stops one step short"
-
-    Every other output here is the file a component model reads. The
-    atmosphere is not: it stops at `era5_raw_*.nc`, one step before the
-    `era5_init_processed_internal_*.nc` that ClimaAtmos opens. Closing the gap
-    means porting `to_z_levels_3d_model`, which reconstructs pressure from the
-    IFS hybrid coefficients, integrates geopotential hydrostatically, and
-    interpolates each column onto the target grid. That is a much larger job
-    than the rest of the processing here, so it is left for a follow-up.
+  - The horizontal grid stays the ERA5 one, 0.25 degrees.
+  - The altitudes are [`stretched_altitudes`](@ref ClimaInitialConditions.ERA5.stretched_altitudes):
+    180 layers, 20 m thick at the ground, up to 70.2 km. That is finer than the
+    ClimaAtmos grid, so one file serves models of any resolution with a top up
+    to 70 km.
+  - Heights come from a hydrostatic integration with the IFS hybrid
+    coefficients, and with the ERA5 gravity of 9.80665 m/s^2 rather than the
+    ClimaParams 9.81.
+  - Below the lowest model level, temperature continues at 6.5 K/km and pressure
+    hydrostatically. Other fields keep their lowest value.
+  - `w` is the ERA5 pressure velocity converted to m/s, tapered to 0 between 100
+    and 10 hPa. Pass `vertical_velocity = false` to start from `w = 0`.
 
 MARS can answer a `1/to/137` request with level 1 alone.
 [`validate_dir`](@ref ClimaInitialConditions.ERA5.validate_dir) rejects that, because
@@ -164,35 +155,31 @@ from a single level near the model top.
 ### Differences from WeatherQuest
 
 The processing follows the [WeatherQuest](https://github.com/CliMA/WeatherQuest)
-pipeline that produced the `wxquest_initial_conditions` artifact. WeatherQuest
-`processing/preprocessing.jl` still runs its own copies on `main`; the branch
-that has it call these `process_*` functions instead is not merged yet. The
+pipeline that produced the `wxquest_initial_conditions` artifact, and for the
+atmosphere file the later `--atmos-native-hz --atmos-z-stretch` recipe. The
 differences below are deliberate:
+
+  - **`w` is the right way up.** WeatherQuest `to_z_levels_3d_model` reverses the
+    level order of every field but `w`, so its files hold the pressure velocity
+    of level `k` at level `138 - k`. That gives almost no vertical motion in the
+    troposphere and several m/s near 40 hPa.
+
+  - Heights and pressures are computed in Float64. In Float32, rounding moves the
+    lowest levels by up to a few decimetres, which changes temperature by up to
+    0.1 K in strong surface inversions.
+
+  - Pressure below the lowest model level, and the conversion of `w`, use virtual
+    temperature rather than temperature. The pressure at the ground then equals
+    the ERA5 surface pressure to about 0.1 Pa over the ocean, rather than 2 Pa.
+
+  - The atmosphere file is compressed and has no `z_physical`, which nothing
+    reads.
 
   - The model-level state takes one MARS request, not two. WeatherQuest asks
     separately for `z` and `lnsp`, which are archived on level 1 alone, and
     merges them in. They hold the same surface geopotential and surface
     pressure that the single-level request already supplies as
-    `surface_geopotential` and `sp`, which is what `to_z_levels_3d_model`
-    reads, so the second request is dropped. Neither `crwc` nor `cswc` is
-    requested. The requested set matches the one behind the
-    `wxquest_initial_conditions` artifact rather than WeatherQuest's current
-    `MODEL_LEVEL_PARAM_IDS_FULL`, which also lists `75`, `76`, and `135`. The
-    ClimaAtmos reader treats all three as optional, so they can be added later.
-
-  - Vertical velocity, MARS parameter `135`, is not requested, so `w` is not in
-    the raw file and the atmosphere starts from `w = 0`. ERA5 archives it as
-    the pressure velocity in Pa/s from a hydrostatic model, which is not the
-    vertical velocity a nonhydrostatic model wants, and every initial
-    condition in `wxquest_initial_conditions` starts from `w = 0` for the same
-    reason: the raw files behind them hold no `w` either.
-
-    Note that WeatherQuest can now convert it. `to_z_levels_3d_model` turns
-    omega into a geometric velocity and `processing/preprocessing.jl` calls it
-    with `interp_w = true`, but that path reads `w` from its source file, and
-    when the variable is absent it writes zeros without warning. So asking for
-    the conversion over a file from here is silently a no-op. Requesting `135`
-    again is all it takes to pick the conversion up.
+    `surface_geopotential` and `sp`, so the second request is dropped.
 
   - The files hold only the variables a consumer reads. Dropped, with the
     consumer checked in each case: `si` and `sie` from the land file, which
@@ -227,8 +214,8 @@ credentials, and a CDS request can queue for hours:
 ERA5_NETWORK_TESTS=true julia --project -e 'using Pkg; Pkg.test()'
 ```
 
-They download a date, process and validate it, check the cache hit on a second
-call, and assert the preconditions the model-level preprocessing relies on.
+They download a date, process and validate it, and check the cache hit on a
+second call.
 Real CDS output is the only thing that can break those, for example if CDS
 changes its dimension names or its level order.
 
@@ -238,6 +225,7 @@ changes its dimension names or its level order.
 
 ```@docs
 ClimaInitialConditions.ERA5.fetch_initial_conditions
+ClimaInitialConditions.ERA5.fetch_atmos
 ClimaInitialConditions.ERA5.cache_dir
 ClimaInitialConditions.ERA5.credentials_available
 ClimaInitialConditions.ERA5.files_complete
@@ -266,6 +254,8 @@ model-level and single-level downloads, into the atmosphere state file.
 
 ```@docs
 ClimaInitialConditions.ERA5.build_raw
+ClimaInitialConditions.ERA5.process_atmos
+ClimaInitialConditions.ERA5.stretched_altitudes
 ClimaInitialConditions.ERA5.process_sst
 ClimaInitialConditions.ERA5.process_sic
 ClimaInitialConditions.ERA5.process_land
@@ -279,6 +269,7 @@ ClimaInitialConditions.ERA5.process_albedo
 ClimaInitialConditions.ERA5.validate_dir
 ClimaInitialConditions.ERA5.output_filenames
 ClimaInitialConditions.ERA5.raw_filename
+ClimaInitialConditions.ERA5.atmos_filename
 ClimaInitialConditions.ERA5.sst_filename
 ClimaInitialConditions.ERA5.sic_filename
 ClimaInitialConditions.ERA5.land_filename

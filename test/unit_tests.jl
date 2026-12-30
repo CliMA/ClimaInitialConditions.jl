@@ -85,6 +85,9 @@ function write_fake_model_file(path; expver = false, levels = TEST_MODEL_LEVELS)
             ("v", -5.0),
             ("clwc", 1.0e-5),
             ("ciwc", 1.0e-6),
+            ("crwc", 1.0e-7),
+            ("cswc", 1.0e-8),
+            ("w", 0.1),
         )
             write_var!(name, fill(value, NLON, NLAT, length(levels), 1))
         end
@@ -155,7 +158,9 @@ end
     @test ERA5.land_filename(TEST_DATE) == "era5_land_processed_20240315_0000.nc"
     @test ERA5.bucket_filename(TEST_DATE) == "era5_bucket_processed_20240315_0000.nc"
     @test ERA5.albedo_filename(TEST_DATE) == "albedo_processed_20240315_0000.nc"
-    @test length(ERA5.output_filenames(TEST_DATE)) == 6
+    @test ERA5.atmos_filename(TEST_DATE) ==
+          "era5_init_processed_internal_20240315_0000.nc"
+    @test length(ERA5.output_filenames(TEST_DATE)) == 7
 
     # Times other than 00Z get their own names, so one cache can hold several
     # hours of the same day
@@ -249,9 +254,8 @@ end
     @test request["levtype"] == "ml"
     @test request["levelist"] == "1/to/137"
     @test request["data_format"] == "netcdf"
-    # t, u, v, q, clwc, ciwc; no 135, the vertical velocity
-    @test request["param"] == "130/131/132/133/246/247"
-    @test !occursin("135", request["param"])
+    # t, u, v, q, w, clwc, ciwc, crwc, cswc
+    @test request["param"] == "130/131/132/133/135/246/247/75/76"
 
     surface = ERA5.single_levels_request(TEST_DATE)
     @test "sea_surface_temperature" in surface["variable"]
@@ -351,15 +355,22 @@ end
             for dim in ("longitude", "latitude", "model_level", "valid_time")
                 @test haskey(ds.dim, dim)
             end
-            for name in ("u", "v", "t", "q", "skt", "sp", "surface_geopotential")
+            for name in
+                ("u", "v", "w", "t", "q", "crwc", "skt", "sp", "surface_geopotential")
                 @test haskey(ds, name)
             end
-            # The vertical velocity is not requested, so it is not in the file
-            @test !haskey(ds, "w")
             @test size(Array(ds["t"])) == (NLON, NLAT, NLEVELS, 1)
             @test all(Array(ds["surface_geopotential"]) .== 100.0f0)
             # The levels keep the order CDS delivers, 1 at the top
             @test Array(ds["model_level"]) == TEST_MODEL_LEVELS
+        end
+
+        # Atmosphere: on the default altitudes, with every variable
+        NCDatasets.NCDataset(joinpath(dir, ERA5.atmos_filename(TEST_DATE))) do ds
+            @test Array(ds["z"]) == ERA5.stretched_altitudes()
+            @test size(ds["t"]) == (NLON, NLAT, 181)
+            @test all(isapprox.(Array(ds["clwc"]), 1.0f-5))
+            @test all(isapprox.(Array(ds["cswc"]), 1.0f-8))
         end
 
         # SST: Celsius, land filled, rolled longitudes, 4 time points
@@ -639,5 +650,209 @@ end
         out = joinpath(dir, "c.nc")
         @test_throws Exception ERA5.process_sst(timeless, out)
         @test ERA5.process_sst(timeless, out; date = TEST_DATE) == out
+    end
+end
+
+"""
+Write a raw atmosphere file whose fields all vary with height, and with a
+different terrain height in each longitude. A constant field looks the same
+upside down, so it cannot show a level that ends up in the wrong place.
+"""
+function write_raw_with_structure(path; skip = ())
+    # Deterministic and different at every level: `level` is 1 at the top
+    profiles = (
+        t = level -> 210 + 0.6 * level,
+        q = level -> 1.0e-4 * level / NLEVELS,
+        u = level -> 60 - 0.4 * level,
+        v = level -> 0.1 * level,
+        w = level -> 0.01 * level,
+        clwc = level -> 1.0e-7 * level,
+        ciwc = level -> 2.0e-7 * level,
+        crwc = level -> 3.0e-7 * level,
+        cswc = level -> 4.0e-7 * level,
+    )
+    NCDatasets.NCDataset(path, "c") do ds
+        define_fake_coords!(ds)
+        NCDatasets.defDim(ds, "model_level", NLEVELS)
+        NCDatasets.defVar(ds, "model_level", TEST_MODEL_LEVELS, ("model_level",))
+        dims = ("longitude", "latitude", "model_level", "valid_time")
+        for (name, profile) in pairs(profiles)
+            String(name) in skip && continue
+            # A latitude trend, to check that latitude is flipped with the data
+            data = [
+                Float32(profile(level) * (1 + 0.001 * j)) for _ in 1:NLON, j in 1:NLAT,
+                level in 1:NLEVELS, _ in 1:1
+            ]
+            NCDatasets.defVar(ds, String(name), data, dims)
+        end
+        dims = ("longitude", "latitude", "valid_time")
+        height = [500.0 * (i - 1) for i in 1:NLON, _ in 1:NLAT, _ in 1:1]
+        NCDatasets.defVar(ds, "surface_geopotential", height .* ERA5.GRAVITY, dims)
+        NCDatasets.defVar(ds, "sp", 101325 .* exp.(-height ./ 8000), dims)
+        NCDatasets.defVar(ds, "skt", fill(285.0, NLON, NLAT, 1), dims)
+    end
+    return path
+end
+
+@testset "stretched altitudes" begin
+    z = ERA5.stretched_altitudes()
+    @test length(z) == 181
+    @test z[1] == 0
+    @test z[2] ≈ 20 atol = 0.01
+    @test z[end] == 70_200
+    # The spacing grows all the way up
+    @test issorted(diff(z))
+    # Values from the WeatherQuest build that the defaults come from
+    @test z[3] ≈ 40.5982 atol = 0.01
+    @test z[91] ≈ 8442.683 atol = 0.02
+    @test_throws Exception ERA5.stretched_altitudes(; dz_bottom = 1000.0)
+    @test_throws Exception ERA5.stretched_altitudes(; n_elements = 1)
+end
+
+@testset "model level heights and pressures" begin
+    # A dry isothermal column has the known pressure sp * exp(-z / H)
+    t = fill(280.0f0, 1, 1, NLEVELS)
+    q = zeros(Float32, 1, 1, NLEVELS)
+    height = 1500.0
+    phi = fill(height * ERA5.GRAVITY, 1, 1)
+    heights, log_p = ERA5.model_level_columns(t, q, fill(85_000.0, 1, 1), phi)
+    @test all(diff(vec(heights)) .> 0)
+    @test all(diff(vec(log_p)) .< 0)
+    # The lowest level is about 10 m above the ground
+    @test 5 < heights[1] - height < 15
+    H = ERA5.R_DRY * 280 / ERA5.GRAVITY
+    expected = log(85_000) .- (vec(heights) .- height) ./ H
+    # Not the thick top layers, where the mean pressure is not at the mean height
+    @test maximum(abs, vec(log_p)[1:100] .- expected[1:100]) < 1.0e-3
+    @test_throws Exception ERA5.model_level_columns(t[:, :, 1:60], q, [1.0;;], phi)
+end
+
+@testset "atmosphere file keeps every field the right way up" begin
+    mktempdir() do dir
+        raw = write_raw_with_structure(joinpath(dir, "raw.nc"))
+        # Altitudes at the model levels of one column, so its values come back
+        # exactly and any level in the wrong place shows
+        read(name) = NCDatasets.NCDataset(raw) do ds
+            Float64.(Array(ds[name]))
+        end
+        (i, j) = (3, 2)
+        t, q = (read(name)[:, :, end:-1:1, 1] for name in ("t", "q"))
+        sp, phi = (read(name)[:, :, 1] for name in ("sp", "surface_geopotential"))
+        heights, log_p = ERA5.model_level_columns(t, q, sp, phi)
+        z = heights[i, j, :]
+
+        out = ERA5.process_atmos(raw, joinpath(dir, "atmos.nc"); z)
+        NCDatasets.NCDataset(out) do ds
+            @test issorted(Array(ds["lat"]))
+            # Latitude is flipped, along with the data
+            jj = NLAT + 1 - j
+            @test Array(ds["lat"])[jj] == TEST_LAT[j]
+            for name in ("t", "q", "u", "v", "clwc", "ciwc", "crwc", "cswc")
+                source = read(name)[i, j, end:-1:1, 1]
+                @test all(isapprox.(ds[name][i, jj, :], source; rtol = 1.0e-5))
+            end
+            p = exp.(log_p[i, j, :])
+            @test all(isapprox.(ds["p_3d"][i, jj, :], p; rtol = 1.0e-5))
+
+            # Downward omega is positive and grows toward the ground here
+            omega = read("w")[i, j, end:-1:1, 1]
+            rho = p ./ (ERA5.R_DRY .* ERA5.virtual_temperature.(t[i, j, :], q[i, j, :]))
+            taper = clamp.((p .- 1000) ./ 9000, 0, 1)
+            w = -omega ./ (rho .* ERA5.GRAVITY) .* taper
+            @test all(isapprox.(ds["w"][i, jj, :], w; rtol = 1.0e-4, atol = 1.0e-6))
+            @test all(ds["w"][:, :, end] .== 0)
+
+            # Surface fields repeat at every altitude
+            @test all(ds["skt"][:, :, :] .== 285)
+            @test ds["p"][i, jj, 1] == ds["p"][i, jj, end] == Float32(sp[i, j])
+            @test ds["z_sfc"][i, jj, 1] ≈ 1000
+        end
+    end
+end
+
+@testset "atmosphere below the lowest model level" begin
+    mktempdir() do dir
+        raw = write_raw_with_structure(joinpath(dir, "raw.nc"))
+        # The terrain is at 0, 500, ..., 3500 m, so these are the surface heights
+        surfaces = 0.0:500.0:3500.0
+        out = ERA5.process_atmos(raw, joinpath(dir, "atmos.nc"); z = surfaces)
+        NCDatasets.NCDataset(out) do ds
+            t, p, sp = (Array(ds[name]) for name in ("t", "p_3d", "p"))
+            u = Array(ds["u"])
+            for i in 1:NLON
+                # The pressure at the ground is the surface pressure
+                @test p[i, 1, i] ≈ sp[i, 1, 1] atol = 1
+                i == 1 && continue
+                # Below ground: the lapse rate, hydrostatic pressure, flat wind
+                @test t[i, 1, 1] - t[i, 1, i] ≈ 0.0065 * surfaces[i] rtol = 1.0e-3
+                @test p[i, 1, 1] > p[i, 1, i]
+                @test u[i, 1, 1] == u[i, 1, i]
+            end
+        end
+    end
+end
+
+@testset "atmosphere file options and failures" begin
+    mktempdir() do dir
+        raw = write_raw_with_structure(joinpath(dir, "raw.nc"))
+        z = [0.0, 1000.0, 5000.0]
+        still = joinpath(dir, "still.nc")
+        ERA5.process_atmos(raw, still; z, vertical_velocity = false)
+        NCDatasets.NCDataset(still) do ds
+            @test all(iszero, Array(ds["w"]))
+            @test ds.attrib["vertical_velocity"] == "zero"
+        end
+
+        # An old raw file without w and condensate still works
+        old = joinpath(dir, "old_raw.nc")
+        write_raw_with_structure(old; skip = ("w", "crwc", "cswc"))
+        NCDatasets.NCDataset(ERA5.process_atmos(old, joinpath(dir, "old.nc"); z)) do ds
+            @test all(iszero, Array(ds["w"]))
+            @test !haskey(ds, "crwc")
+            @test haskey(ds, "clwc")
+        end
+
+        # A failure leaves neither a partial file nor a temporary directory
+        broken = write_raw_with_structure(joinpath(dir, "broken.nc"))
+        NCDatasets.NCDataset(ds -> (ds["v"][1, 1, 5, 1] = NaN), broken, "a")
+        before = readdir(dir)
+        @test_throws Exception ERA5.process_atmos(broken, joinpath(dir, "bad.nc"))
+        @test_throws Exception ERA5.process_atmos(raw, joinpath(dir, "bad.nc"); z = [1, 0])
+        @test readdir(dir) == before
+    end
+end
+
+@testset "fetch_atmos builds from what is there" begin
+    mktempdir() do dir
+        recorded = []
+        retrieve_fn = make_fake_retrieve(recorded)
+        path = joinpath(dir, ERA5.atmos_filename(TEST_DATE))
+
+        # From a raw file alone, without a download
+        write_raw_with_structure(joinpath(dir, ERA5.raw_filename(TEST_DATE)))
+        @test ERA5.fetch_atmos(TEST_DATE; dir, retrieve_fn) == path
+        @test isfile(path)
+        @test isempty(recorded)
+        @test length(readdir(dir)) == 2
+
+        # A file that is already there is left alone, whoever made it
+        write(path, "made elsewhere")
+        @test ERA5.fetch_atmos(TEST_DATE; dir, retrieve_fn) == path
+        @test read(path, String) == "made elsewhere"
+
+        # Unless it belongs to a cache from an older version of this package
+        write(joinpath(dir, ERA5.version_filename(TEST_DATE)), "1")
+        ERA5.fetch_atmos(TEST_DATE; dir, retrieve_fn)
+        @test length(recorded) == 2
+        @test ERA5.files_complete(dir, TEST_DATE)
+        ERA5.validate_dir(dir, TEST_DATE)
+    end
+
+    # Nothing there at all, so everything is fetched
+    mktempdir() do dir
+        recorded = []
+        ERA5.fetch_atmos(TEST_DATE; dir, retrieve_fn = make_fake_retrieve(recorded))
+        @test length(recorded) == 2
+        @test ERA5.files_complete(dir, TEST_DATE)
     end
 end
